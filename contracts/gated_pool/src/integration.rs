@@ -53,7 +53,7 @@ use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger as _},
     vec, Env, IntoVal, InvokeError,
 };
-use test_support::{Contracts, GatedPoolClient, KYC};
+use test_support::{Contracts, GatedPoolClient, SampleCredential, KYC};
 
 use credential_verifier::Error as VerifierError;
 use proof_registry::Error as ProofRegistryError;
@@ -362,15 +362,10 @@ fn untrusted_issuer_cannot_submit_through_proof_registry() {
         .issuers
         .is_valid_issuer(&w.issuer, &symbol_short!("kyc")));
 
-    let res = w.c.registry.try_submit_proof(
-        &holder,
-        &w.issuer,
-        &symbol_short!("kyc"),
-        &KYC.proof_bytes(&env),
-        &KYC.public_inputs_bytes(&env),
-        &None,
-        &EXPIRY,
-    );
+    let res = SampleCredential::new(&env, &w.issuer)
+        .holder(&holder)
+        .expiry(EXPIRY)
+        .try_submit(&w.c);
     assert_eq!(
         expect_err_code(res),
         ProofRegistryError::IssuerNotTrusted as u32
@@ -414,15 +409,11 @@ fn unregistered_vk_version_propagates_verifier_error() {
     let holder = Address::generate(&env);
 
     // Version 7 was never registered for kyc.
-    let res = w.c.registry.try_submit_proof(
-        &holder,
-        &w.issuer,
-        &symbol_short!("kyc"),
-        &KYC.proof_bytes(&env),
-        &KYC.public_inputs_bytes(&env),
-        &Some(7u32),
-        &EXPIRY,
-    );
+    let res = SampleCredential::new(&env, &w.issuer)
+        .holder(&holder)
+        .vk_version(7)
+        .expiry(EXPIRY)
+        .try_submit(&w.c);
     assert_eq!(
         expect_err_code(res),
         VerifierError::VkNotSet as u32,
@@ -473,15 +464,11 @@ fn deprecated_vk_version_propagates_verifier_error() {
     assert_eq!(verifier.get_latest_version(&symbol_short!("kyc")), 2);
 
     let holder = Address::generate(&env);
-    let res = w.c.registry.try_submit_proof(
-        &holder,
-        &w.issuer,
-        &symbol_short!("kyc"),
-        &KYC.proof_bytes(&env),
-        &KYC.public_inputs_bytes(&env),
-        &Some(2u32),
-        &EXPIRY,
-    );
+    let res = SampleCredential::new(&env, &w.issuer)
+        .holder(&holder)
+        .vk_version(2)
+        .expiry(EXPIRY)
+        .try_submit(&w.c);
     assert_eq!(
         expect_err_code(res),
         VerifierError::VersionDeprecated as u32,
@@ -496,16 +483,10 @@ fn deprecated_vk_version_propagates_verifier_error() {
     // Deprecating version 2 did not break submissions that explicitly target
     // the still-live version 1 (the deprecated flag is per-version, and latest
     // pointer 2 is only consulted for `None`).
-    let holder_b = Address::generate(&env);
-    w.c.registry.submit_proof(
-        &holder_b,
-        &w.issuer,
-        &symbol_short!("kyc"),
-        &KYC.proof_bytes(&env),
-        &KYC.public_inputs_bytes(&env),
-        &Some(1u32),
-        &EXPIRY,
-    );
+    let holder_b = SampleCredential::new(&env, &w.issuer)
+        .vk_version(1)
+        .expiry(EXPIRY)
+        .submit(&w.c);
     assert!(
         w.c.registry
             .is_verified(&holder_b, &symbol_short!("kyc"), &None)
@@ -552,15 +533,10 @@ fn paused_registry_rejects_submissions_until_unpause() {
         ],
     );
 
-    let res = w.c.registry.try_submit_proof(
-        &holder,
-        &w.issuer,
-        &symbol_short!("kyc"),
-        &KYC.proof_bytes(&env),
-        &KYC.public_inputs_bytes(&env),
-        &None,
-        &EXPIRY,
-    );
+    let res = SampleCredential::new(&env, &w.issuer)
+        .holder(&holder)
+        .expiry(EXPIRY)
+        .try_submit(&w.c);
     assert_eq!(
         expect_err_code(res),
         ProofRegistryError::SubmissionsPaused as u32
@@ -648,15 +624,10 @@ fn issuer_revoked_midflight_rejects_submission() {
 
     // The mid-flight submission now fails the cross-contract trust check.
     let holder = Address::generate(&env);
-    let res = w.c.registry.try_submit_proof(
-        &holder,
-        &w.issuer,
-        &symbol_short!("kyc"),
-        &KYC.proof_bytes(&env),
-        &KYC.public_inputs_bytes(&env),
-        &None,
-        &EXPIRY,
-    );
+    let res = SampleCredential::new(&env, &w.issuer)
+        .holder(&holder)
+        .expiry(EXPIRY)
+        .try_submit(&w.c);
     assert_eq!(
         expect_err_code(res),
         ProofRegistryError::IssuerNotTrusted as u32

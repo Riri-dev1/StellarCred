@@ -12,7 +12,7 @@ use soroban_sdk::{
     },
     vec, Address, Bytes, BytesN, Env, IntoVal, Symbol,
 };
-use test_support::{public_inputs_to_u32, Contracts, AGE, AGGREGATE, FUNDS, KYC};
+use test_support::{public_inputs_to_u32, Contracts, SampleCredential, AGE, AGGREGATE, FUNDS, KYC};
 
 // The real UltraHonk artifacts for the positive-path circuits (KYC, FUNDS, AGE,
 // AGGREGATE) live in the shared `test_support` catalog, so they are declared
@@ -123,8 +123,7 @@ fn submit(env: &Env, h: &Harness, holder: &Address, expiry: u64) {
 /// The wired stack with a separate issuer per credential type, for the batch
 /// tests that need one trusted key per circuit.
 struct MultiHarness {
-    registry: ProofRegistryClient<'static>,
-    issuer_registry: IssuerRegistryClient<'static>,
+    c: Contracts,
     kyc_issuer: Address,
     funds_issuer: Address,
     age_issuer: Address,
@@ -136,8 +135,7 @@ fn deploy_multi(env: &Env) -> MultiHarness {
     let funds_issuer = c.enable(env, &FUNDS);
     let age_issuer = c.enable(env, &AGE);
     MultiHarness {
-        registry: ProofRegistryClient::new(env, &c.registry_id),
-        issuer_registry: IssuerRegistryClient::new(env, &c.issuer_registry_id),
+        c,
         kyc_issuer,
         funds_issuer,
         age_issuer,
@@ -243,34 +241,13 @@ fn expires_after_ledger_time_passes() {
 fn rejects_wrong_issuer_key() {
     let env = Env::default();
     env.mock_all_auths();
-    let admin = Address::generate(&env);
+    let c = Contracts::deploy(&env);
+    let issuer = c.register_issuer_with_key(&env, &["kyc"], BytesN::from_array(&env, &[3u8; 64]));
+    c.set_vk(&env, &KYC, 1);
 
-    let ir_id = env.register(IssuerRegistry, (admin.clone(),));
-    let issuer = Address::generate(&env);
-    IssuerRegistryClient::new(&env, &ir_id).register_issuer(
-        &issuer,
-        &BytesN::from_array(&env, &[3u8; 64]),
-        &vec![&env, symbol_short!("kyc")],
-    );
-    let v_id = env.register(CredentialVerifier, (admin.clone(),));
-    CredentialVerifierClient::new(&env, &v_id).set_vk(
-        &symbol_short!("kyc"),
-        &1u32,
-        &KYC.vk_bytes(&env),
-    );
-    let pr_id = env.register(ProofRegistry, (admin, v_id, ir_id));
-    let registry = ProofRegistryClient::new(&env, &pr_id);
-
-    let holder = Address::generate(&env);
-    let res = registry.try_submit_proof(
-        &holder,
-        &issuer,
-        &symbol_short!("kyc"),
-        &KYC.proof_bytes(&env),
-        &KYC.public_inputs_bytes(&env),
-        &None,
-        &9999,
-    );
+    let res = SampleCredential::new(&env, &issuer)
+        .expiry(9999)
+        .try_submit(&c);
     assert!(res.is_err());
 }
 
@@ -278,19 +255,13 @@ fn rejects_wrong_issuer_key() {
 fn rejects_untrusted_issuer() {
     let env = Env::default();
     env.mock_all_auths();
-    let h = deploy(&env);
-    let holder = Address::generate(&env);
+    let c = Contracts::deploy(&env);
+    let _issuer = c.enable(&env, &KYC);
     let stranger = Address::generate(&env);
 
-    let res = h.registry.try_submit_proof(
-        &holder,
-        &stranger,
-        &symbol_short!("kyc"),
-        &KYC.proof_bytes(&env),
-        &KYC.public_inputs_bytes(&env),
-        &None,
-        &9999,
-    );
+    let res = SampleCredential::new(&env, &stranger)
+        .expiry(9999)
+        .try_submit(&c);
     assert!(res.is_err());
 }
 
@@ -298,20 +269,13 @@ fn rejects_untrusted_issuer() {
 fn rejects_invalid_proof() {
     let env = Env::default();
     env.mock_all_auths();
-    let h = deploy(&env);
-    let holder = Address::generate(&env);
+    let c = Contracts::deploy(&env);
+    let issuer = c.enable(&env, &KYC);
 
-    let mut bad = KYC.proof.to_vec();
-    bad[5000] ^= 0xff;
-    let res = h.registry.try_submit_proof(
-        &holder,
-        &h.issuer,
-        &symbol_short!("kyc"),
-        &Bytes::from_slice(&env, &bad),
-        &KYC.public_inputs_bytes(&env),
-        &None,
-        &9999,
-    );
+    let res = SampleCredential::new(&env, &issuer)
+        .tampered()
+        .expiry(9999)
+        .try_submit(&c);
     assert!(res.is_err());
 }
 
@@ -564,40 +528,22 @@ fn batch_all_pass() {
 
     let submissions = vec![
         &env,
-        kyc_submission(&env, &h.kyc_issuer, 9999),
-        ProofSubmission {
-            credential_type: symbol_short!("funds"),
-            proof: FUNDS.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, FUNDS.public_inputs),
-            issuer_id: h.funds_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
-        ProofSubmission {
-            credential_type: symbol_short!("age"),
-            proof: AGE.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, AGE.public_inputs),
-            issuer_id: h.age_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
+        SampleCredential::new(&env, &h.kyc_issuer)
+            .expiry(9999)
+            .submission(),
+        SampleCredential::new(&env, &h.funds_issuer)
+            .circuit(&FUNDS)
+            .expiry(9999)
+            .submission(),
+        SampleCredential::new(&env, &h.age_issuer)
+            .circuit(&AGE)
+            .expiry(9999)
+            .submission(),
     ];
-    h.registry.submit_proofs(&holder, &submissions);
-    assert!(
-        h.registry
-            .is_verified(&holder, &symbol_short!("kyc"), &None)
-            .0
-    );
-    assert!(
-        h.registry
-            .is_verified(&holder, &symbol_short!("funds"), &None)
-            .0
-    );
-    assert!(
-        h.registry
-            .is_verified(&holder, &symbol_short!("age"), &None)
-            .0
-    );
+    h.c.registry.submit_proofs(&holder, &submissions);
+    assert!(h.c.verify(&env, &holder, &KYC));
+    assert!(h.c.verify(&env, &holder, &FUNDS));
+    assert!(h.c.verify(&env, &holder, &AGE));
 }
 
 #[test]
@@ -608,29 +554,21 @@ fn batch_one_fail_reverts_all() {
     let h = deploy_multi(&env);
     let holder = Address::generate(&env);
 
-    let mut bad_funds = FUNDS.proof.to_vec();
-    bad_funds[5000] ^= 0xff;
-
     let submissions = vec![
         &env,
-        kyc_submission(&env, &h.kyc_issuer, 9999),
-        ProofSubmission {
-            credential_type: symbol_short!("funds"),
-            proof: Bytes::from_slice(&env, &bad_funds),
-            public_inputs: public_inputs_to_u32(&env, FUNDS.public_inputs),
-            issuer_id: h.funds_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
+        SampleCredential::new(&env, &h.kyc_issuer)
+            .expiry(9999)
+            .submission(),
+        SampleCredential::new(&env, &h.funds_issuer)
+            .circuit(&FUNDS)
+            .tampered()
+            .expiry(9999)
+            .submission(),
     ];
 
-    let res = h.registry.try_submit_proofs(&holder, &submissions);
+    let res = h.c.registry.try_submit_proofs(&holder, &submissions);
     assert!(res.is_err());
-    assert!(
-        !h.registry
-            .is_verified(&holder, &symbol_short!("kyc"), &None)
-            .0
-    );
+    assert!(!h.c.verify(&env, &holder, &KYC));
 }
 
 #[test]
@@ -820,25 +758,23 @@ fn submit_proofs_batch_emits_expected_events() {
 
     let submissions = vec![
         &env,
-        kyc_submission(&env, &h.kyc_issuer, 1000),
-        ProofSubmission {
-            credential_type: symbol_short!("funds"),
-            proof: FUNDS.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, FUNDS.public_inputs),
-            issuer_id: h.funds_issuer.clone(),
-            expiry: 2000,
-            vk_version: None,
-        },
+        SampleCredential::new(&env, &h.kyc_issuer)
+            .expiry(1000)
+            .submission(),
+        SampleCredential::new(&env, &h.funds_issuer)
+            .circuit(&FUNDS)
+            .expiry(2000)
+            .submission(),
     ];
 
-    h.registry.submit_proofs(&holder, &submissions);
+    h.c.registry.submit_proofs(&holder, &submissions);
 
     assert_eq!(
-        env.events().all().filter_by_contract(&h.registry.address),
+        env.events().all().filter_by_contract(&h.c.registry_id),
         vec![
             &env,
             (
-                h.registry.address.clone(),
+                h.c.registry_id.clone(),
                 (
                     symbol_short!("proof_reg"),
                     symbol_short!("submitted"),
@@ -854,7 +790,7 @@ fn submit_proofs_batch_emits_expected_events() {
                 .into_val(&env),
             ),
             (
-                h.registry.address.clone(),
+                h.c.registry_id.clone(),
                 (
                     symbol_short!("proof_reg"),
                     symbol_short!("submitted"),
@@ -1899,12 +1835,12 @@ fn batch_accepts_credentials_signed_with_retired_keys() {
     let h = deploy_multi(&env);
     let holder = Address::generate(&env);
 
-    h.issuer_registry.rotate_issuer_key(
+    h.c.issuers.rotate_issuer_key(
         &h.kyc_issuer,
         &replacement_key(&env, 9),
         &(ROT_T0 + ROT_WINDOW),
     );
-    h.issuer_registry.rotate_issuer_key(
+    h.c.issuers.rotate_issuer_key(
         &h.age_issuer,
         &replacement_key(&env, 10),
         &(ROT_T0 + ROT_WINDOW),
@@ -1912,41 +1848,23 @@ fn batch_accepts_credentials_signed_with_retired_keys() {
 
     let submissions = vec![
         &env,
-        kyc_submission(&env, &h.kyc_issuer, ROT_T0 + 1000),
-        ProofSubmission {
-            credential_type: symbol_short!("funds"),
-            proof: FUNDS.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, FUNDS.public_inputs),
-            issuer_id: h.funds_issuer.clone(),
-            expiry: ROT_T0 + 1000,
-            vk_version: None,
-        },
-        ProofSubmission {
-            credential_type: symbol_short!("age"),
-            proof: AGE.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, AGE.public_inputs),
-            issuer_id: h.age_issuer.clone(),
-            expiry: ROT_T0 + 1000,
-            vk_version: None,
-        },
+        SampleCredential::new(&env, &h.kyc_issuer)
+            .expiry(ROT_T0 + 1000)
+            .submission(),
+        SampleCredential::new(&env, &h.funds_issuer)
+            .circuit(&FUNDS)
+            .expiry(ROT_T0 + 1000)
+            .submission(),
+        SampleCredential::new(&env, &h.age_issuer)
+            .circuit(&AGE)
+            .expiry(ROT_T0 + 1000)
+            .submission(),
     ];
 
-    h.registry.submit_proofs(&holder, &submissions);
-    assert!(
-        h.registry
-            .is_verified(&holder, &symbol_short!("kyc"), &None)
-            .0
-    );
-    assert!(
-        h.registry
-            .is_verified(&holder, &symbol_short!("funds"), &None)
-            .0
-    );
-    assert!(
-        h.registry
-            .is_verified(&holder, &symbol_short!("age"), &None)
-            .0
-    );
+    h.c.registry.submit_proofs(&holder, &submissions);
+    assert!(h.c.verify(&env, &holder, &KYC));
+    assert!(h.c.verify(&env, &holder, &FUNDS));
+    assert!(h.c.verify(&env, &holder, &AGE));
 }
 
 /// Same guarantee for the aggregate layout, where each credential's key sits
@@ -2310,34 +2228,28 @@ proptest! {
 
         let submissions = vec![
             &env,
-            ProofSubmission {
-                credential_type: symbol_short!("kyc"),
-                proof: KYC.proof_bytes(&env),
-                public_inputs: public_inputs_to_u32(&env, KYC.public_inputs),
-                issuer_id: h.kyc_issuer.clone(),
-                expiry: 9999,
-                vk_version: None,
-            },
-            ProofSubmission {
-                credential_type: symbol_short!("funds"),
-                proof: Bytes::from_slice(&env, &bad_proof),
-                public_inputs: public_inputs_to_u32(&env, FUNDS.public_inputs),
-                issuer_id: h.funds_issuer.clone(),
-                expiry: 9999,
-                vk_version: None,
-            },
+            SampleCredential::new(&env, &h.kyc_issuer)
+                .expiry(9999)
+                .submission(),
+            SampleCredential::new(&env, &h.funds_issuer)
+                .circuit(&FUNDS)
+                .proof(Bytes::from_slice(&env, &bad_proof))
+                .expiry(9999)
+                .submission(),
         ];
 
-        let res = h.registry.try_submit_proofs(&holder, &submissions);
+        let res = h.c.registry.try_submit_proofs(&holder, &submissions);
         prop_assert!(res.is_err(), "batch with bad proof must fail");
 
         // CRITICAL INVARIANT: the valid KYC proof must NOT have been stored.
         let (kyc_valid, _, _) = h
+            .c
             .registry
             .is_verified(&holder, &symbol_short!("kyc"), &None);
         prop_assert!(!kyc_valid, "batch reverted: kyc proof must not be stored");
 
         let (funds_valid, _, _) = h
+            .c
             .registry
             .is_verified(&holder, &symbol_short!("funds"), &None);
         prop_assert!(!funds_valid, "batch reverted: funds proof must not be stored");
@@ -2450,48 +2362,31 @@ fn batch_duplicate_type_invariant_rejects_all_combinations() {
     let h = deploy_multi(&env);
     let holder = Address::generate(&env);
 
-    let kyc_sub = ProofSubmission {
-        credential_type: symbol_short!("kyc"),
-        proof: KYC.proof_bytes(&env),
-        public_inputs: public_inputs_to_u32(&env, KYC.public_inputs),
-        issuer_id: h.kyc_issuer.clone(),
-        expiry: 9999,
-        vk_version: None,
-    };
-    let funds_sub = ProofSubmission {
-        credential_type: symbol_short!("funds"),
-        proof: FUNDS.proof_bytes(&env),
-        public_inputs: public_inputs_to_u32(&env, FUNDS.public_inputs),
-        issuer_id: h.funds_issuer.clone(),
-        expiry: 9999,
-        vk_version: None,
-    };
+    let kyc_sub = SampleCredential::new(&env, &h.kyc_issuer)
+        .expiry(9999)
+        .submission();
+    let funds_sub = SampleCredential::new(&env, &h.funds_issuer)
+        .circuit(&FUNDS)
+        .expiry(9999)
+        .submission();
 
     // kyc, kyc, funds — duplicate kyc.
     let batch1 = vec![&env, kyc_sub.clone(), kyc_sub.clone(), funds_sub.clone()];
     assert!(
-        h.registry.try_submit_proofs(&holder, &batch1).is_err(),
+        h.c.registry.try_submit_proofs(&holder, &batch1).is_err(),
         "batch with duplicate kyc must fail"
     );
 
     // funds, kyc, funds — duplicate funds.
     let batch2 = vec![&env, funds_sub.clone(), kyc_sub.clone(), funds_sub];
     assert!(
-        h.registry.try_submit_proofs(&holder, &batch2).is_err(),
+        h.c.registry.try_submit_proofs(&holder, &batch2).is_err(),
         "batch with duplicate funds must fail"
     );
 
     // Verify nothing was stored from either failed batch.
-    assert!(
-        !h.registry
-            .is_verified(&holder, &symbol_short!("kyc"), &None)
-            .0
-    );
-    assert!(
-        !h.registry
-            .is_verified(&holder, &symbol_short!("funds"), &None)
-            .0
-    );
+    assert!(!h.c.verify(&env, &holder, &KYC));
+    assert!(!h.c.verify(&env, &holder, &FUNDS));
 }
 
 /// Invariant: revoking one credential type leaves every other type intact.
@@ -2505,62 +2400,40 @@ fn single_revocation_does_not_affect_other_types() {
 
     let submissions = vec![
         &env,
-        ProofSubmission {
-            credential_type: symbol_short!("kyc"),
-            proof: KYC.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, KYC.public_inputs),
-            issuer_id: h.kyc_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
-        ProofSubmission {
-            credential_type: symbol_short!("funds"),
-            proof: FUNDS.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, FUNDS.public_inputs),
-            issuer_id: h.funds_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
-        ProofSubmission {
-            credential_type: symbol_short!("age"),
-            proof: AGE.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, AGE.public_inputs),
-            issuer_id: h.age_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
+        SampleCredential::new(&env, &h.kyc_issuer)
+            .expiry(9999)
+            .submission(),
+        SampleCredential::new(&env, &h.funds_issuer)
+            .circuit(&FUNDS)
+            .expiry(9999)
+            .submission(),
+        SampleCredential::new(&env, &h.age_issuer)
+            .circuit(&AGE)
+            .expiry(9999)
+            .submission(),
     ];
-    h.registry.submit_proofs(&holder, &submissions);
+    h.c.registry.submit_proofs(&holder, &submissions);
 
     // Revoke only kyc.
-    h.registry
+    h.c.registry
         .revoke(&h.kyc_issuer, &holder, &symbol_short!("kyc"), &None);
 
     // kyc must be revoked.
-    assert!(
-        !h.registry
-            .is_verified(&holder, &symbol_short!("kyc"), &None)
-            .0
-    );
+    assert!(!h.c.verify(&env, &holder, &KYC));
     assert!(!h
+        .c
         .registry
         .check_claim(&holder, &symbol_short!("kyc"), &None, &None));
 
     // funds and age must remain valid.
-    assert!(
-        h.registry
-            .is_verified(&holder, &symbol_short!("funds"), &None)
-            .0
-    );
+    assert!(h.c.verify(&env, &holder, &FUNDS));
     assert!(h
+        .c
         .registry
         .check_claim(&holder, &symbol_short!("funds"), &None, &None));
-    assert!(
-        h.registry
-            .is_verified(&holder, &symbol_short!("age"), &None)
-            .0
-    );
+    assert!(h.c.verify(&env, &holder, &AGE));
     assert!(h
+        .c
         .registry
         .check_claim(&holder, &symbol_short!("age"), &None, &None));
 }
@@ -2581,41 +2454,26 @@ fn batch_expiry_rejects_all_if_any_invalid() {
     let submissions = vec![
         &env,
         // Valid submission with expiry in the future.
-        ProofSubmission {
-            credential_type: symbol_short!("kyc"),
-            proof: KYC.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, KYC.public_inputs),
-            issuer_id: h.kyc_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
+        SampleCredential::new(&env, &h.kyc_issuer)
+            .expiry(9999)
+            .submission(),
         // Invalid submission: expiry in the past.
-        ProofSubmission {
-            credential_type: symbol_short!("funds"),
-            proof: FUNDS.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, FUNDS.public_inputs),
-            issuer_id: h.funds_issuer.clone(),
-            expiry: 4999, // before current timestamp 5000
-            vk_version: None,
-        },
+        SampleCredential::new(&env, &h.funds_issuer)
+            .circuit(&FUNDS)
+            .expiry(4999) // before current timestamp 5000
+            .submission(),
     ];
 
     assert!(
-        h.registry.try_submit_proofs(&holder, &submissions).is_err(),
+        h.c.registry
+            .try_submit_proofs(&holder, &submissions)
+            .is_err(),
         "batch with past expiry must fail"
     );
 
     // Neither proof must be stored.
-    assert!(
-        !h.registry
-            .is_verified(&holder, &symbol_short!("kyc"), &None)
-            .0
-    );
-    assert!(
-        !h.registry
-            .is_verified(&holder, &symbol_short!("funds"), &None)
-            .0
-    );
+    assert!(!h.c.verify(&env, &holder, &KYC));
+    assert!(!h.c.verify(&env, &holder, &FUNDS));
 }
 
 /// Invariant: a successful batch stores every credential with its own issuer
@@ -2630,69 +2488,56 @@ fn successful_batch_preserves_issuer_and_threshold() {
 
     let submissions = vec![
         &env,
-        ProofSubmission {
-            credential_type: symbol_short!("kyc"),
-            proof: KYC.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, KYC.public_inputs),
-            issuer_id: h.kyc_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
-        ProofSubmission {
-            credential_type: symbol_short!("funds"),
-            proof: FUNDS.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, FUNDS.public_inputs),
-            issuer_id: h.funds_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
-        ProofSubmission {
-            credential_type: symbol_short!("age"),
-            proof: AGE.proof_bytes(&env),
-            public_inputs: public_inputs_to_u32(&env, AGE.public_inputs),
-            issuer_id: h.age_issuer.clone(),
-            expiry: 9999,
-            vk_version: None,
-        },
+        SampleCredential::new(&env, &h.kyc_issuer)
+            .expiry(9999)
+            .submission(),
+        SampleCredential::new(&env, &h.funds_issuer)
+            .circuit(&FUNDS)
+            .expiry(9999)
+            .submission(),
+        SampleCredential::new(&env, &h.age_issuer)
+            .circuit(&AGE)
+            .expiry(9999)
+            .submission(),
     ];
-    h.registry.submit_proofs(&holder, &submissions);
+    h.c.registry.submit_proofs(&holder, &submissions);
 
     // Verify each credential type has the correct issuer and threshold.
-    let kyc_record = h
-        .registry
-        .get_record(&holder, &symbol_short!("kyc"))
-        .unwrap();
+    let kyc_record =
+        h.c.registry
+            .get_record(&holder, &symbol_short!("kyc"))
+            .unwrap();
     assert_eq!(kyc_record.issuer, Some(h.kyc_issuer.clone()));
     assert_eq!(kyc_record.threshold, None); // kyc has no threshold
     assert!(!kyc_record.revoked);
     assert_eq!(kyc_record.expiry, 9999);
 
-    let funds_record = h
-        .registry
-        .get_record(&holder, &symbol_short!("funds"))
-        .unwrap();
+    let funds_record =
+        h.c.registry
+            .get_record(&holder, &symbol_short!("funds"))
+            .unwrap();
     assert_eq!(funds_record.issuer, Some(h.funds_issuer.clone()));
     assert_eq!(funds_record.threshold, Some(200_000)); // funds threshold from public inputs
     assert!(!funds_record.revoked);
     assert_eq!(funds_record.expiry, 9999);
 
-    let age_record = h
-        .registry
-        .get_record(&holder, &symbol_short!("age"))
-        .unwrap();
+    let age_record =
+        h.c.registry
+            .get_record(&holder, &symbol_short!("age"))
+            .unwrap();
     assert_eq!(age_record.issuer, Some(h.age_issuer.clone()));
     assert_eq!(age_record.threshold, Some(18)); // age threshold from public inputs
     assert!(!age_record.revoked);
     assert_eq!(age_record.expiry, 9999);
 
     // Trusted issuer filters must work correctly.
-    assert!(h.registry.check_claim(
+    assert!(h.c.registry.check_claim(
         &holder,
         &symbol_short!("kyc"),
         &None,
         &Some(vec![&env, h.kyc_issuer.clone()]),
     ));
-    assert!(!h.registry.check_claim(
+    assert!(!h.c.registry.check_claim(
         &holder,
         &symbol_short!("kyc"),
         &None,

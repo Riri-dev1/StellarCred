@@ -44,8 +44,11 @@
 use credential_verifier::CredentialVerifier;
 use gated_pool::GatedPool;
 use issuer_registry::IssuerRegistry;
-use proof_registry::{ProofRegistry, ProofSubmission};
-use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env, Symbol, Vec};
+use proof_registry::ProofRegistry;
+use soroban_sdk::{
+    testutils::Address as _, Address, Bytes, BytesN, ConversionError, Env, Error as SdkError,
+    InvokeError, Symbol, Vec,
+};
 
 // A contract crate's own test target compiles that crate twice: once as the
 // lib under test and once as `test_support`'s dependency. The two copies are
@@ -55,7 +58,7 @@ use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env, Symbol, 
 pub use credential_verifier::CredentialVerifierClient;
 pub use gated_pool::GatedPoolClient;
 pub use issuer_registry::{IssuerRegistryClient, TrustAction};
-pub use proof_registry::ProofRegistryClient;
+pub use proof_registry::{ProofRegistryClient, ProofSubmission};
 
 /// Include a raw artifact from `fixtures/<circuit>/<part>`.
 ///
@@ -579,5 +582,215 @@ impl AggregateCall {
             &self.public_inputs,
             &self.expiries,
         );
+    }
+}
+
+// ── Sample credential builder ────────────────────────────────────────────────
+
+/// Default lifetime (in seconds) added to the current ledger timestamp when
+/// [`SampleCredential`] does not override its expiry (~11.5 days, well within
+/// `MAX_CREDENTIAL_TTL_SECS`).
+pub const DEFAULT_EXPIRY_OFFSET: u64 = 1_000_000;
+
+/// Return type of [`SampleCredential::try_submit`], matching the generated
+/// `ProofRegistryClient::try_submit_proof` signature.
+pub type TrySubmitResult = Result<Result<(), ConversionError>, Result<SdkError, InvokeError>>;
+
+/// Builder for sample test credentials backed by the checked-in circuit fixtures.
+///
+/// Defaults to [`KYC`], a freshly generated holder address, an expiry of
+/// `env.ledger().timestamp().saturating_add(DEFAULT_EXPIRY_OFFSET)`,
+/// `vk_version = None`, and the circuit's real proof and public inputs.
+/// Override only the fields your test scenario varies, then call
+/// [`SampleCredential::submit`], [`SampleCredential::try_submit`], or
+/// [`SampleCredential::submission`].
+///
+/// # Example
+///
+/// ```ignore
+/// use test_support::{Contracts, SampleCredential, FUNDS, KYC};
+///
+/// let env = Env::default();
+/// env.mock_all_auths();
+/// let c = Contracts::deploy(&env);
+/// let issuer = c.enable(&env, &KYC);
+///
+/// // Common case: one-line KYC submission for a fresh holder.
+/// let holder = SampleCredential::new(&env, &issuer).submit(&c);
+/// assert!(c.verify(&env, &holder, &KYC));
+///
+/// // Override only what the test cares about.
+/// let funds_issuer = c.enable(&env, &FUNDS);
+/// SampleCredential::new(&env, &funds_issuer)
+///     .circuit(&FUNDS)
+///     .holder(&holder)
+///     .expiry(9_999)
+///     .vk_version(1)
+///     .submit(&c);
+/// ```
+pub struct SampleCredential<'a> {
+    env: &'a Env,
+    circuit: &'static Circuit,
+    holder: Address,
+    issuer: Address,
+    expiry: u64,
+    vk_version: Option<u32>,
+    proof: Option<Bytes>,
+}
+
+impl<'a> SampleCredential<'a> {
+    /// Start a sample credential for `issuer` using [`KYC`] and sensible
+    /// defaults for holder, expiry, VK version, and proof bytes.
+    pub fn new(env: &'a Env, issuer: &Address) -> Self {
+        Self {
+            env,
+            circuit: &KYC,
+            holder: Address::generate(env),
+            issuer: issuer.clone(),
+            expiry: env
+                .ledger()
+                .timestamp()
+                .saturating_add(DEFAULT_EXPIRY_OFFSET),
+            vk_version: None,
+            proof: None,
+        }
+    }
+
+    /// Select a different checked-in circuit fixture (default: [`KYC`]).
+    pub fn circuit(mut self, circuit: &'static Circuit) -> Self {
+        self.circuit = circuit;
+        self
+    }
+
+    /// Override the holder address (default: freshly generated via `Address::generate`).
+    pub fn holder(mut self, holder: &Address) -> Self {
+        self.holder = holder.clone();
+        self
+    }
+
+    /// Override the expiry timestamp (default: `now + DEFAULT_EXPIRY_OFFSET`).
+    pub fn expiry(mut self, expiry: u64) -> Self {
+        self.expiry = expiry;
+        self
+    }
+
+    /// Pin an explicit verification key version (default: `None`, i.e. latest).
+    pub fn vk_version(mut self, version: u32) -> Self {
+        self.vk_version = Some(version);
+        self
+    }
+
+    /// Substitute raw proof bytes instead of the circuit's real fixture proof.
+    pub fn proof(mut self, proof: Bytes) -> Self {
+        self.proof = Some(proof);
+        self
+    }
+
+    /// Substitute the circuit's one-byte-flipped proof for negative tests.
+    pub fn tampered(mut self) -> Self {
+        self.proof = Some(self.circuit.tampered_proof(self.env));
+        self
+    }
+
+    /// Submit this credential through `contracts.registry.submit_proof`,
+    /// returning the holder address. Panics if the submission reverts.
+    pub fn submit(&self, contracts: &Contracts) -> Address {
+        contracts.registry.submit_proof(
+            &self.holder,
+            &self.issuer,
+            &self.circuit.ct(self.env),
+            &self.proof_bytes(),
+            &self.circuit.public_inputs_bytes(self.env),
+            &self.vk_version,
+            &self.expiry,
+        );
+        self.holder.clone()
+    }
+
+    /// Submit this credential through `contracts.registry.try_submit_proof`,
+    /// returning the raw client result so negative tests can assert on error codes.
+    pub fn try_submit(&self, contracts: &Contracts) -> TrySubmitResult {
+        contracts.registry.try_submit_proof(
+            &self.holder,
+            &self.issuer,
+            &self.circuit.ct(self.env),
+            &self.proof_bytes(),
+            &self.circuit.public_inputs_bytes(self.env),
+            &self.vk_version,
+            &self.expiry,
+        )
+    }
+
+    /// Build a batch [`ProofSubmission`] entry from this credential's fields.
+    pub fn submission(&self) -> ProofSubmission {
+        ProofSubmission {
+            credential_type: self.circuit.ct(self.env),
+            proof: self.proof_bytes(),
+            public_inputs: public_inputs_to_u32(self.env, self.circuit.public_inputs),
+            issuer_id: self.issuer.clone(),
+            expiry: self.expiry,
+            vk_version: self.vk_version,
+        }
+    }
+
+    fn proof_bytes(&self) -> Bytes {
+        self.proof
+            .clone()
+            .unwrap_or_else(|| self.circuit.proof_bytes(self.env))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_credential_defaults_submit_and_overrides_apply() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let c = Contracts::deploy(&env);
+        let kyc_issuer = c.enable(&env, &KYC);
+        let funds_issuer = c.enable(&env, &FUNDS);
+
+        // Defaults: KYC circuit, generated holder, future expiry, latest VK.
+        let holder = SampleCredential::new(&env, &kyc_issuer).submit(&c);
+        assert!(c.verify(&env, &holder, &KYC));
+        let kyc_record = c
+            .registry
+            .get_record(&holder, &KYC.ct(&env))
+            .expect("default submission should store a KYC claim");
+        assert_eq!(kyc_record.expiry, DEFAULT_EXPIRY_OFFSET);
+
+        // Overrides: circuit, explicit holder, expiry, and explicit VK version.
+        let custom_expiry = 42_000;
+        SampleCredential::new(&env, &funds_issuer)
+            .circuit(&FUNDS)
+            .holder(&holder)
+            .expiry(custom_expiry)
+            .vk_version(1)
+            .submit(&c);
+        let funds_record = c
+            .registry
+            .get_record(&holder, &FUNDS.ct(&env))
+            .expect("overridden submission should store a funds claim");
+        assert_eq!(funds_record.expiry, custom_expiry);
+        assert_eq!(funds_record.issuer, Some(funds_issuer.clone()));
+
+        // Negative override: tampered proof is rejected by real verification.
+        let tampered_res = SampleCredential::new(&env, &kyc_issuer)
+            .tampered()
+            .try_submit(&c);
+        assert!(tampered_res.is_err());
+
+        // Batch submission shape preserves overrides.
+        let sub = SampleCredential::new(&env, &funds_issuer)
+            .circuit(&FUNDS)
+            .expiry(custom_expiry)
+            .vk_version(1)
+            .submission();
+        assert_eq!(sub.credential_type, FUNDS.ct(&env));
+        assert_eq!(sub.issuer_id, funds_issuer);
+        assert_eq!(sub.expiry, custom_expiry);
+        assert_eq!(sub.vk_version, Some(1));
     }
 }
